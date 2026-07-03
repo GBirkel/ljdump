@@ -42,11 +42,11 @@ __To get the full archive of a very large journal, you may need to run the scrip
 
 If you don't have Python 3 installed, [download it from here](https://www.python.org/downloads/).  All the default settings are fine when you run the installer.
 
-Next, download ljdump [from the releases page](https://github.com/GBirkel/ljdump/releases/).  (Go for the zipfile in the "Assets" section.)  Open up the zip file on your machine and drag everything out into a new folder.  Then, the simplest way to go is to double-click `ljdump.py`, which will open a terminal window.
+Next, download ljdump [from the releases page](https://github.com/GBirkel/ljdump/releases/).  (Go for the zipfile in the "Assets" section.)  Open up the zip file on your machine and drag everything out into a new folder.  Then, the simplest way to go is to double-click `scripts/ljdump.py`, which will open a terminal window.
 
 If you want to use the image caching feature, you'll need to launch the terminal window first.  Try right-clicking in the folder where you dragged the ljdump files, and choosing "Open in Terminal".  A terminal window should open that's already pointed to that directory.  Enter the following:
 
-`./ljdump.py --cache_images`
+`./scripts/ljdump.py --cache_images`
 
 ### MacOS ###
 
@@ -54,7 +54,7 @@ Download ljdump [from the releases page](https://github.com/GBirkel/ljdump/relea
 
 Launch the Terminal app, either by typing it into Spotlight or going to the Utilities folder in Applications and opening it from there.  In the Terminal window that appears, type `cd ` (without pressing "return" yet) and then go back to your Finder window.  Drag the decompressed ljdump folder into the Terminal window.  The location of the folder in the filesystem will appear after your `cd ` command.  Press "return." The Terminal window is now pointing at that folder.
 
-Enter `./ljdump.py` (or `./ljdump.py --cache_images` if you want to cache images) and hit "return."
+Enter `./scripts/ljdump.py` (or `./scripts/ljdump.py --cache_images` if you want to cache images) and hit "return."
 
 At this point, if you haven't ever run a Python 3 script before on your machine, a window may pop up from Apple saying you need to install the developer tools, like so:
 
@@ -114,10 +114,137 @@ If image caching is on, this option will prevent the script from re-trying any i
 
 Note that you can run the script that generates the HTML by itself, skipping over the synchronization process.  Running it repeatedly will let you cache lots of images without bothering the journal servers:
 
-`./ljdumptohtml.py --cache_images`
+`./scripts/ljdumptohtml.py --cache_images`
+
+## Fetching a journal with `dwscrape.py`
+
+`dwscrape.py` fetches a journal into the ljdump database format and lets you
+pick *how*, with `--method` (default `sync`):
+
+* `sync` — ljdump's XML-RPC incremental sync (your own journal; only fetches
+  what changed since the last run; needs `--username`/`--password`). This is the
+  same engine as `ljdump.py`.
+* `scrape` — HTTP pagination scraping (works for other people's public journals,
+  which the XML-RPC sync can't reach).
+* `archive` — HTTP archive-page crawl; more reliable than plain pagination.
+
+```bash
+# Incremental sync of your own journal (default)
+scripts/dwscrape.py juan_gandhi --username juan_gandhi --password PASSWORD
+
+# Scrape someone else's public journal over HTTP
+scripts/dwscrape.py kdanilov --method scrape
+scripts/dwscrape.py kdanilov --method archive
+
+# Credentials may also come from a config file
+scripts/dwscrape.py kdanilov --config ./juan_gandhi.config --method archive
+```
+
+(`--use-archive` is still accepted as a deprecated alias for `--method archive`.)
+
+
+## Posting and editing entries
+
+Besides archiving, this project can push entries *back* to Dreamwidth over
+XML-RPC. The shared library `blog.py` exposes a `Blog` class with two methods:
+
+* `Blog.post(subject, body, tags, security, post_date)` → creates a new entry
+  (`LJ.XMLRPC.postevent`).
+* `Blog.edit(itemid, subject, body, tags, security, post_date)` → overwrites an
+  existing entry, identified by its server-side `itemid` (`LJ.XMLRPC.editevent`).
+
+Both authenticate with `auth_method="clear"` (plain username/password), so use
+an `https://` server URL. `security` is one of `public`, `friends`, `private`;
+passing a `post_date` posts the entry back-dated.
+
+### Post a text file — `post.py`
+
+The first line of the file is the subject, the rest is the body.
+
+```bash
+python scripts/post.py path/to/entry.txt \
+  --user USERNAME --password PASSWORD \
+  [--tags "tag1, tag2"] [--security public|friends|private] \
+  [--date 2021-11-17T09:19:00+00:00]
+```
+
+### Post entries from a database — `post_from_db.py`
+
+Reads rows from a journal database under `work/` and posts them. Note that
+`--db` is resolved relative to the `work/` directory (e.g. `--db
+juan_gandhi/journal.db` reads `work/juan_gandhi/journal.db`).
+
+```bash
+# A single entry by itemid:
+python scripts/post_from_db.py --user USERNAME --password PASSWORD \
+  --db juan_gandhi/journal.db --itemid 4066 [--server https://www.dreamwidth.org] \
+  [--security public|friends|private] [--dry-run]
+
+# Or a batch, by SQL WHERE clause against the entries table:
+python scripts/post_from_db.py --user USERNAME --password PASSWORD \
+  --db juan_gandhi/journal.db --where "eventtime LIKE '2009-06%'"
+```
+
+Exactly one of `--itemid` or `--where` is required. The script throttles between
+posts and prints the resulting URL for each. `--dry-run` lists the matched
+entries without posting. Entries are posted back-dated to their original
+`eventtime`.
+
+### Update existing entries — `update_from_db.py`
+
+Overwrites **existing** server entries with the content of database rows, via
+`editevent`. `--itemid` takes a single itemid or a comma-separated list. By
+default the entry edited on the server is the one with the same itemid as the
+database row; use `--target-itemid` (single itemid only) to point at a different
+server-side entry (e.g. one created fresh by `post_from_db.py` and assigned a
+new id by the server). As with `post_from_db.py`, `--db` is resolved relative to
+`work/`.
+
+```bash
+python scripts/update_from_db.py --user USERNAME --password PASSWORD \
+  --db juan_gandhi/journal.db --itemid 4066[,4067,...] \
+  [--target-itemid 67890] [--server https://www.dreamwidth.org] \
+  [--security public|friends|private] [--dry-run]
+```
+
+With several itemids the entries are updated in turn (throttled between them);
+an itemid that isn't in the database is reported and skipped. `--dry-run` prints
+the database itemid and the server itemid that *would* be edited for each, so
+you can confirm before running it live. On success each prints `OK` and the
+entry's URL. The per-entry logic is also exposed as
+`update_one(db, account, itemid, target_itemid=None, security="public", dry_run=False)`
+for use from other scripts.
+
+### Compare a stored entry with the live version — `compare_from_db.py`
+
+Fetches an entry from the server and compares its content (subject, tags, body)
+against the copy stored in the database. If they match it says so; if not, it
+prints a single unified diff (standard `---`/`+++`/`@@` format, with context),
+so only the changed regions show even for long entries. When writing to a
+terminal it highlights the differing characters in color — database in blue,
+online in red — so you can spot exactly what changed within a line. Line-ending
+differences are ignored. As with the scripts above, `--db` is resolved relative
+to `work/`.
+
+```bash
+python scripts/compare_from_db.py --user USERNAME --password PASSWORD \
+  --db juan_gandhi/journal.db --itemid 4066 \
+  [--server https://www.dreamwidth.org] [--journal community] \
+  [--color auto|always|never]
+```
+
+`--color` defaults to `auto` (color when stdout is a terminal); use `always` to
+keep color when piping, or `never` to disable it. Exit status is diff-style:
+`0` if identical, `1` if they differ, `2` if the entry is missing on either
+side. The comparison logic is also exposed as
+`compare_entry(db, account, itemid, journal=None, color=False)` for use from
+other scripts; it returns a result dict (`in_db`, `online`, `identical`,
+`differences`, `report`).
+
 
 ## Have fun!  ##
 
 You should know that there's no warranty here, and no guarantee that Dreamwidth or Livejournal won't shut off their XML-RPC protocol at some point.  Try not to aggravate them by downloading your journal a thousand times, mmmkay?
 
 A Livejournal [community](https://ljdump.livejournal.com) was set up for questions or comments on the original version of this script back in 2009, but it has not seen attention for years.  Say [hello to me here](https://garote.dreamwidth.org/330489.html) if you have feedback.
+

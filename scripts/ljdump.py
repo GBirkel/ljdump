@@ -27,88 +27,58 @@
 
 import argparse, codecs, os, pickle, pprint, re, shutil, sys, xml.dom.minidom
 import xmlrpc.client
-from getpass import getpass
-import urllib
-from xml.sax import saxutils
-from datetime import *
-from ljdumpsqlite import *
+from ljdumpdb import *
+from config import *
+from account import *
+from db import *
+from utils import *
 from ljdumptohtml import ljdumptohtml
-
-
-MimeExtensions = {
-    "image/gif": ".gif",
-    "image/jpeg": ".jpg",
-    "image/png": ".png",
-}
-
-
-def getljsession(journal_server, username, password):
-    """Log in with password and get session cookie."""
-    d = dict(   mode="sessiongenerate",
-                user=username,
-                auth_method="clear",
-                password=password
-    )
-    data = urllib.parse.urlencode(d).encode("utf-8")
-    r = urllib.request.urlopen(journal_server+"/interface/flat", data=data)
-    response = {}
-    while True:
-        name = r.readline()
-        if len(name) == 0:
-            break
-        value = r.readline()
-        response[name.decode('utf-8').strip()] = value.decode('utf-8').strip()
-    r.close()
-    return response['ljsession']
-
 
 def gettext(e):
     if len(e) == 0:
         return ""
     return e[0].firstChild.nodeValue
 
-
-def ljdump(journal_server, username, password, journal_short_name, ljuniq=None, verbose=True, max_to_fetch=100, make_pages=False, cache_images=False, retry_images=True):
+def ljdump(config, journal, verbose=True, max_to_fetch=100, make_pages=False, cache_images=False, retry_images=True):
+    journal_path = f"{config.workdir}/{journal}"
+    account = config.account
+    journal_server = account.url
+    username = account.user
 
     m = re.search("(.*)/interface/xmlrpc", journal_server)
     if m:
-        journal_server = m.group(1)
-    if username != journal_short_name:
-        authas = "&authas=%s" % journal_short_name
+      journal_server = m.group(1)
+    if username != journal:
+      authas = "&authas=%s" % journal_path
     else:
-        authas = ""
+      authas = ""
 
     if verbose:
-        print("Fetching journal entries for: %s" % journal_short_name)
+        print("Fetching journal entries for: %s" % journal)
     try:
-        os.mkdir(journal_short_name)
-        print("Created subdirectory: %s" % journal_short_name)
+        os.mkdir(journal_path)
+        print("Created subdirectory: %s" % journal_path)
     except:
         pass
 
-    ljsession = getljsession(journal_server, username, password)
+    session = account.startSession()
 
     server = xmlrpc.client.ServerProxy(journal_server+"/interface/xmlrpc")
 
     def authed(params):
-        """Transform API call params to include authorization."""
-        return dict(auth_method='clear', username=username, password=password, **params)
+      """Transform API call params to include authorization."""
+      return dict(auth_method='clear', username=account.user, password=account.password, **params)
 
     new_entry_count = 0
     new_comment_count = 0
     errors = 0
 
-    conn = None
-    cur = None
+    db_path = f"{journal_path}/journal.db"
+    db = LJDB(db_path, verbose)
 
-    # create a database connection
-    conn = connect_to_local_journal_db("%s/journal.db" % journal_short_name, verbose)
-    if not conn:
-        os._exit(os.EX_IOERR)
-    create_tables_if_missing(conn, verbose)
-    cur = conn.cursor()
+    db.create_tables_if_missing()
 
-    sync_status = get_sync_status_or_defaults(cur, "", 0)
+    sync_status = db.get_sync_status_or_defaults("", 0)
 
     #
     # Entries (events)
@@ -136,61 +106,70 @@ def ljdump(journal_server, username, password, journal_short_name, ljuniq=None, 
     #pprint.pprint(r)
     #os._exit(os.EX_OK)
 
-    # There is apparently no support for fetching pages here, so repeated calls
-    # to this will fetch overlapping lists of events (which can be quite long)
-    # as we catch up to the present.  If getevents syncitems (above) worked properly
-    # we could avoid this.
-    r = server.LJ.XMLRPC.syncitems(authed({
+    try:
+      # There is apparently no support for fetching pages here, so repeated calls
+      # to this will fetch overlapping lists of events (which can be quite long)
+      # as we catch up to the present.  If getevents syncitems (above) worked properly
+      # we could avoid this.
+      r = server.LJ.XMLRPC.syncitems(authed({
         'ver': 1,
         'lastsync': sync_status['last_sync'],
-        'usejournal': journal_short_name,
-    }))
+        'usejournal': journal,
+      }))
+    except xmlrpc.client.ProtocolError as x:
+      fail(f"Failed synching, last sync={sync_status['last_sync']}")
 
     if verbose:
-        print("Sync items to process: %s out of %s returned." % (min(max_to_fetch, len(r['syncitems'])), len(r['syncitems'])))
+      print("Sync items to process: %s out of %s returned." % (min(max_to_fetch, len(r['syncitems'])), len(r['syncitems'])))
 
     for item in r['syncitems']:
-        if item['item'][0] == 'L':
-            if verbose:
-                print("Fetching journal entry %s (%s)" % (item['item'], item['action']))
-            try:
-                e = server.LJ.XMLRPC.getevents(authed({
-                    'ver': 1,
-                    'selecttype': "one",
-                    'itemid': item['item'][2:],
-                    'usejournal': journal_short_name,
-                }))
-                if e['events']:
-                    ev = e['events'][0]
-                    new_entry_count += 1
+      if item['item'][0] == 'L':
 
-                    # Process the event
+        if verbose:
+            print(f"{dt.datetime.now()} Fetching journal entry {item['item']} ({item['action']})")
+        try:
+          throttle()
+          e = server.LJ.XMLRPC.getevents(authed({
+              'ver': 1,
+              'selecttype': "one",
+              'itemid': item['item'][2:],
+              'usejournal': journal,
+          }))
+          if e['events']:
+            ev = e['events'][0]
+            new_entry_count += 1
 
-                    # Wanna do a bulk replace of something in your entire journal? This is how.
-                    #ev['event'] = re.sub('http://(edu.|staff.|)mmcs.sfedu.ru/~ulysses',
-                    #                     'https://a-pelenitsyn.github.io/Files',
-                    #                     str(ev['event']))
-                    # Write modified event to server
-                    #d = datetime.strptime(ev['eventtime'], '%Y-%m-%d %H:%M:%S')
-                    #ev1 = dict(lineendings="pc", year=d.year, mon=d.month, day=d.day,
-                    #          hour=d.hour, min=d.minute, **ev)
-                    #r1 = server.LJ.XMLRPC.editevent(authed(ev1))
+            # Process the event
 
-                    insert_or_update_event(cur, verbose, ev)
+            # Wanna do a bulk replace of something in your entire journal? This is how.
+            #ev['event'] = re.sub('http://(edu.|staff.|)mmcs.sfedu.ru/~ulysses',
+            #                     'https://a-pelenitsyn.github.io/Files',
+            #                     str(ev['event']))
+            # Write modified event to server
+            #d = datetime.strptime(ev['eventtime'], '%Y-%m-%d %H:%M:%S')
+            #ev1 = dict(lineendings="pc", year=d.year, mon=d.month, day=d.day,
+            #          hour=d.hour, min=d.minute, **ev)
+            #r1 = server.LJ.XMLRPC.editevent(authed(ev1))
 
-                    if new_entry_count > max_to_fetch:
-                        break
+            db.insert_or_update_event(ev)
 
-                else:
-                    print("Unexpected empty item: %s" % item['item'])
-                    errors += 1
-            except xmlrpc.client.Fault as x:
-                print("Error getting item: %s" % item['item'])
-                pprint.pprint(x)
-                errors += 1
+            if new_entry_count > max_to_fetch:
+              break
 
-        # Assuming these emerge from the server in order by date from least to most recent...
-        sync_status['last_sync'] = item['time']
+          else:
+            print(f"Unexpected empty item: {item['item']}")
+            errors += 1
+        except xmlrpc.client.Fault as x:
+          print(f"Fault getting item: {item['item']}")
+          pprint.pprint(x)
+          errors += 1
+        except xmlrpc.client.ProtocolError as pe:
+            print(f"ProtocolError({pe.url}, {pe.errcode}, {pe.errmsg}) getting item: {item['item']}")
+            pprint.pprint(x)
+            errors += 1
+
+      # Assuming these emerge from the server in order by date from least to most recent...
+      sync_status['last_sync'] = item['time']
         
     #
     # Comments
@@ -199,10 +178,10 @@ def ljdump(journal_server, username, password, journal_short_name, ljuniq=None, 
     max_comment_id = sync_status['last_max_comment_id']
 
     if verbose:
-        print("Fetching journal comment metadata for \"%s\" starting at ID %d" % (journal_short_name, max_comment_id))
+        print(f"Fetching journal comment metadata for \"{journal}\" starting at ID {max_comment_id}")
 
     try:
-        f = open("%s/comment.meta" % journal_short_name)
+        f = open(f"{journal_path}/comment.meta")
         metacache = pickle.load(f)
         f.close()
     except:
@@ -217,7 +196,7 @@ def ljdump(journal_server, username, password, journal_short_name, ljuniq=None, 
             r = urllib.request.urlopen(
                     urllib.request.Request(
                         journal_server + url,
-                        headers = {'Cookie': "ljsession="+ljsession}
+                        headers = {'Cookie': "ljsession="+session}
                     )
                 )
             meta = xml.dom.minidom.parse(r)
@@ -245,9 +224,9 @@ def ljdump(journal_server, username, password, journal_short_name, ljuniq=None, 
             print("Fetched %d metadata entries. Our max_comment_id is now %s. Highest comment_id on server is %d." % (meta_comments_fetched_count, new_max_comment_id, maxid))
 
         for u in meta.getElementsByTagName("usermap"):
-            insert_or_update_user_in_map(cur, verbose, u.getAttribute("id"), u.getAttribute("user"))
+            db.insert_or_update_user_in_map(u.getAttribute("id"), u.getAttribute("user"))
 
-    usermap = get_users_map(cur, verbose)
+    usermap = db.get_users_map()
 
     # Make a reduced array of comment ids, containing only the ids
     # between the id of the comment we fetched in the last session,
@@ -277,7 +256,7 @@ def ljdump(journal_server, username, password, journal_short_name, ljuniq=None, 
                 r = urllib.request.urlopen(
                     urllib.request.Request(
                         journal_server+"/export_comments.bml?get=comment_body&startid=%d&numitems=%d%s" % (commentid, meta_comments_fetched_count, authas),
-                        headers = {'Cookie': "ljsession="+ljsession}
+                        headers = {'Cookie': "ljsession="+session}
                     )
                 )
                 meta = xml.dom.minidom.parse(r)
@@ -313,7 +292,7 @@ def ljdump(journal_server, username, password, journal_short_name, ljuniq=None, 
             except ValueError:
                 pass
 
-            was_new = insert_or_update_comment(cur, verbose, db_comment)
+            was_new = db.insert_or_update_comment(db_comment)
             if was_new:
                 new_comment_count += 1
 
@@ -332,7 +311,7 @@ def ljdump(journal_server, username, password, journal_short_name, ljuniq=None, 
     }))
 
     for t in r['moods']:
-        insert_or_update_mood(cur, verbose,
+        db.insert_or_update_mood(
             {   'id': t['id'],
                 'name': t['name'],
                 'parent': t['parent']})
@@ -359,7 +338,7 @@ def ljdump(journal_server, username, password, journal_short_name, ljuniq=None, 
             if 'public' in s: ts_public = s['public']
             if 'level' in s: ts_level = s['level']
 
-        insert_or_update_tag(cur, verbose,
+        db.insert_or_update_tag(
             {   'name': possible_unicode_or_none(t['name']),
                 'display': t['display'],
                 'security_private': ts_private,
@@ -371,32 +350,34 @@ def ljdump(journal_server, username, password, journal_short_name, ljuniq=None, 
     #
     # Userpics and user general info
     #
-
-    r = server.LJ.XMLRPC.login(authed({
+    try:
+      r = server.LJ.XMLRPC.login(authed({
         'ver': 1,
         'getpickws': 1,
         'getpickwurls': 1,
-    }))
+      }))
+    except ProtocolError as pe:
+      fail(f"Failed to log in, trying to get userpics and info, got {pe}")
 
     userpics = dict(zip(map(possible_unicode_or_none, r['pickws']), r['pickwurls']))
     if r['defaultpicurl']:
         userpics['*'] = r['defaultpicurl']
 
-    insert_or_update_user_info(cur, verbose,
-        {   'journal_short_name': journal_short_name,
+    db.insert_or_update_user_info(
+        {   'journal_short_name': journal,
             'defaultpicurl': possible_unicode_or_none(r['defaultpicurl']),
             'fullname': possible_unicode_or_none(r['fullname']),
             'userid': r['userid']
         })
 
-    if username == journal_short_name:
+    if username == journal:
         try:
-            os.mkdir("%s/userpics" % (journal_short_name))
+            os.mkdir("%s/userpics" % (journal))
         except OSError as e:
             if e.errno == 17:   # Folder already exists
                 pass
         if verbose:
-            print("Fetching userpics for: %s" % journal_short_name)
+            print("Fetching userpics for: %s" % journal)
 
         for p in userpics:
             if p is not None:
@@ -405,22 +386,22 @@ def ljdump(journal_server, username, password, journal_short_name, ljuniq=None, 
                 picfn = re.sub(r'[*?\\/:<> "|]', "_", p)
                 try:
                     picfn = codecs.utf_8_decode(picfn)[0]
-                    picf = open("%s/userpics/%s%s" % (journal_short_name, picfn, ext), "wb")
+                    picf = open(f"{journal_path}/userpics/{picfn}{ext}", "wb")
                 except:
                     # for installations where the above utf_8_decode doesn't work
                     picfn = "".join([ord(x) < 128 and x or "_" for x in picfn])
-                    picf = open("%s/userpics/%s%s" % (journal_short_name, picfn, ext), "wb")
+                    picf = open(f"{journal_path}/userpics/{picfn}{ext}", "wb")
                 shutil.copyfileobj(pic, picf)
                 pic.close()
                 picf.close()
-                insert_or_update_icon(cur, verbose,
+                db.insert_or_update_icon(
                     {   'keywords': p,
                         'filename': (picfn+ext),
                         'url': userpics[p]})
 
     sync_status['last_max_comment_id'] = new_max_comment_id
 
-    set_sync_status(cur, sync_status)
+    db.set_sync_status(sync_status)
 
     if verbose or (new_entry_count > 0 or new_comment_count > 0):
         if original_last_sync:
@@ -429,18 +410,17 @@ def ljdump(journal_server, username, password, journal_short_name, ljuniq=None, 
             print("%d new entries, %d new comments" % (new_entry_count, new_comment_count))
     if errors > 0:
         print("%d errors" % errors)
-
-    finish_with_database(conn, cur)
-
+    db.close(None)
     if make_pages:
         ljdumptohtml(
-            username=username,
-            ljuniq=ljuniq,
-            journal_short_name=journal_short_name,
-            verbose=verbose,
+            config,
+            LJDB(db_path, verbose),
+            journal_name=journal,
             cache_images=cache_images,
             retry_images=retry_images
         )
+
+
 
 if __name__ == "__main__":
     args = argparse.ArgumentParser(description="Livejournal archive utility")
@@ -454,62 +434,15 @@ if __name__ == "__main__":
                       help="build a cache of images referenced in entries")
     args.add_argument("--dont_retry_images", "-d", action='store_false', dest='retry_images',
                       help="don't retry images that failed to cache once already")
+    args.add_argument("--user", type=str, default='ljdump', dest='user_name', help="Name of config file dot config")
     args = args.parse_args()
-    if os.access("ljdump.config", os.F_OK):
-        config = xml.dom.minidom.parse("ljdump.config")
-        journal_server = config.documentElement.getElementsByTagName("server")[0].childNodes[0].data
-        username = config.documentElement.getElementsByTagName("username")[0].childNodes[0].data
+    configPath = args.user_name + ".config"
+    config = setup(configPath, args)
 
-        journals = [e.childNodes[0].data for e in config.documentElement.getElementsByTagName("journal")]
-        if not journals:
-            journals = [username]
-
-        password_els = config.documentElement.getElementsByTagName("password")
-        if len(password_els) > 0:
-            password = password_els[0].childNodes[0].data
-        else:
-            password = getpass("Password: ")
-
-        ljuniq = None
-        # If a user is hosting images on Dreamwidth and using a config file, they will
-        # put their cookie in the config file.  Asking for it every time would annoy users
-        # who are not hosting images on Dreamwidth.
-        if args.cache_images:
-            ljuniq_els = config.documentElement.getElementsByTagName("ljuniq")
-            if len(ljuniq_els) > 0:
-                ljuniq = ljuniq_els[0].childNodes[0].data
-    else:
-        print("ljdump - livejournal archiver")
-        print
-        default_server = "https://livejournal.com"
-        journal_server = input("Alternative server to use (e.g. 'https://www.dreamwidth.org'), or hit return for '%s': " % default_server) or default_server
-        print
-        print("Enter your Livejournal (or Dreamwidth, etc) username and password.")
-        print
-        username = input("Username: ")
-        password = getpass("Password: ")
-        ljuniq = None
-        if args.cache_images:
-            ljuniq = getpass("ljuniq cookie (for Dreamwidth hosted image downloads, leave blank otherwise): ")
-        print
-        print("You may back up either your own journal, or a community.")
-        print("If you are a community maintainer, you can back up both entries and comments.")
-        print("If you are not a maintainer, you can back up only entries.")
-        print
-        journal = input("Journal to back up (or hit return to back up '%s'): " % username)
-        print
-        if journal:
-            journals = [journal]
-        else:
-            journals = [username]
-
-    for journal in journals:
+    for journal in config.journals:
         ljdump(
-            journal_server=journal_server,
-            username=username,
-            password=password,
-            ljuniq=ljuniq,
-            journal_short_name=journal,
+            config,
+            journal,
             verbose=args.verbose,
             max_to_fetch=args.max_to_fetch,
             make_pages=args.make_pages,

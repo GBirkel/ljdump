@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 #
 # ljdumptohtml.py - convert sqlite livejournal archive to html pages 
-# Garrett Birkel et al
+# Garrett Birkel, Vlad Patryshev, et al
 # Version 1.8
 #
 # LICENSE
@@ -25,17 +25,8 @@
 #
 # Copyright (c) 2024 Garrett Birkel and contributors
 
-
-import os, codecs, pprint, argparse, shutil, xml.dom.minidom
-from getpass import getpass
-import urllib
-import html
-import re
-import calendar
-from datetime import *
-from xml.etree import ElementTree as ET
-from ljdumpsqlite import *
-
+from journal import *
+from account import *
 
 MimeExtensions = {
     "image/gif": ".gif",
@@ -44,15 +35,10 @@ MimeExtensions = {
 }
 
 
-def write_html(filename, html_as_string):
-    f = codecs.open(filename, "w", "UTF-8")
-    f.write(html_as_string)
-
-
-# journal_short_name: Name of journal
+# journal: Name of journal
 # title_text: Text to put in HTML title element
 # in_subfolder: Whether this page will be placed in a subfolder relative to the support files, e.g. stylesheet.css
-def create_template_page(journal_short_name, title_text, in_subfolder=True):
+def create_template_page(journal, title_text, in_subfolder=True):
     page = ET.Element('html',
         attrib={'class': 'csstransforms csstransitions flexbox fontface generatedcontent no-touchevents no-touch'})
     head = ET.SubElement(page, 'head')
@@ -78,7 +64,7 @@ def create_template_page(journal_short_name, title_text, in_subfolder=True):
     header_inner = ET.SubElement(header, 'div', attrib={'class': 'inner'})
     header_h_title = ET.SubElement(header_inner, 'h1', attrib={'id': 'title'})
     header_h_title_span = ET.SubElement(header_h_title, 'span')
-    header_h_title_span.text = journal_short_name
+    header_h_title_span.text = journal.name
     header_h_pagetitle = ET.SubElement(header_inner, 'h2', attrib={'id': 'pagetitle'})
     header_h_pagetitle_span = ET.SubElement(header_h_pagetitle, 'span')
     header_h_pagetitle_span.text = title_text
@@ -172,7 +158,7 @@ def render_comment_and_subcomments_containers(comment, comments_by_id, comment_c
                 'alt': '[personal profile]'})
     if comment['user']:
         a_user = ET.SubElement(span_user, 'a',
-            attrib={'href': ('https://www.dreamwidth.org/users/%s' % comment['user']),
+            attrib={'href': (f'{DREAMWIDTH}/users/%s' % comment['user']),
                     'style': 'font-weight:bold;'})
         a_user.text = comment['user']
     else:
@@ -245,7 +231,7 @@ def render_comments_section(entry, comments, comments_by_id, icons_by_keyword):
     return wrapper
 
 
-def render_one_entry_container(journal_short_name, entry, comments_count, icons_by_keyword, moods_by_id):
+def render_one_entry_container(journal, entry, comments_count, icons_by_keyword, moods_by_id):
     wrapper = ET.Element('div',
         attrib={'class': 'entry-wrapper entry-wrapper-odd security-public restrictions-none journal-type-P has-userpic has-subject',
                 'id': ("entry-wrapper-%s" % (entry['itemid'])) })
@@ -307,9 +293,9 @@ def render_one_entry_container(journal_short_name, entry, comments_count, icons_
                 'style': 'vertical-align: text-bottom; border: 0; padding-right: 1px;',
                 'alt': '[personal profile]'})
     a_user = ET.SubElement(span_user, 'a',
-        attrib={'href': ('https://www.dreamwidth.org/users/%s' % journal_short_name),
+        attrib={'href': (f'{DREAMWIDTH}/users/%s' % journal),
                 'style': 'font-weight:bold;'})
-    a_user.text = journal_short_name
+    a_user.text = journal.name
 
     # This is an empty div that the entry body will be placed in later.
     ET.SubElement(entry_div_contents_inner, 'div',
@@ -395,7 +381,7 @@ def resolve_cached_image_references(content, image_urls_to_filenames):
     # Find any image URLs
     urls_found = re.findall(r'img[^<>]*\ssrc\s?=\s?[\'\"](https?:/+[^\s\"\'()<>]+)[\'\"]', content, flags=re.IGNORECASE)
     # Build a regular expression to detect images hosted on Dreamwidth
-    dw_hosted_pattern = re.compile('^https://(\w+).dreamwidth.org/file/\d+x\d+/(.+)')
+    dw_hosted_pattern = re.compile(r'^https://(\w+).dreamwidth.org/file/\d+x\d+/(.+)')
     uncached_urls = []
 
     for image_url in urls_found:
@@ -412,8 +398,8 @@ def resolve_cached_image_references(content, image_urls_to_filenames):
     return (content, uncached_urls)
 
 
-def create_single_entry_page(journal_short_name, entry, comments, image_urls_to_filenames, icons_by_keyword, moods_by_id, previous_entry=None, next_entry=None):
-    page, content = create_template_page(journal_short_name, "%s entry %s" % (journal_short_name, entry['itemid']), True)
+def create_single_entry_page(journal, entry, comments, image_urls_to_filenames, icons_by_keyword, moods_by_id, previous_entry=None, next_entry=None):
+    page, content = create_template_page(journal, f"{journal.name} entry {entry['itemid']}", True)
 
     # Top navigation area (e.g. "previous" and "next" links)
     topnav_div = ET.SubElement(content, 'div', attrib={'class': 'navigation topnav' })
@@ -434,7 +420,7 @@ def create_single_entry_page(journal_short_name, entry, comments, image_urls_to_
         topnav_a.text = u"Next Entry"
 
     wrapper = render_one_entry_container(
-                journal_short_name=journal_short_name,
+                journal=journal,
                 entry=entry,
                 comments_count=len(comments),
                 icons_by_keyword=icons_by_keyword,
@@ -510,8 +496,8 @@ def create_single_entry_page(journal_short_name, entry, comments, image_urls_to_
     return ''.join(text_strings)
 
 
-def create_history_page(journal_short_name, entries, comments_grouped_by_entry, image_urls_to_filenames, icons_by_keyword, moods_by_id, page_number, previous_page_entry_count=0, next_page_entry_count=0):
-    page, content = create_template_page(journal_short_name, "%s entries page %s" % (journal_short_name, page_number), True)
+def create_history_page(journal, entries, comments_grouped_by_entry, image_urls_to_filenames, icons_by_keyword, moods_by_id, page_number, previous_page_entry_count=0, next_page_entry_count=0):
+    page, content = create_template_page(journal, f"{journal.name} entries page {page_number}", True)
 
     # Top navigation area (e.g. "previous" and "next" links)
     topnav_div = ET.SubElement(content, 'div', attrib={'class': 'navigation topnav' })
@@ -533,7 +519,7 @@ def create_history_page(journal_short_name, entries, comments_grouped_by_entry, 
 
     for entry in entries:
         wrapper = render_one_entry_container(
-                    journal_short_name=journal_short_name,
+                    journal=journal,
                     entry=entry,
                     comments_count=len(comments_grouped_by_entry[entry['itemid']]),
                     icons_by_keyword=icons_by_keyword,
@@ -587,8 +573,8 @@ def create_history_page(journal_short_name, entries, comments_grouped_by_entry, 
     return ''.join(text_strings)
 
 
-def create_table_of_contents_page(journal_short_name, entry_count, entries_table_of_contents, history_page_table_of_contents, tags_encountered, entries_by_tag):
-    page, content = create_template_page(journal_short_name, "%s archive" % journal_short_name, False)
+def create_table_of_contents_page(journal, entry_count, entries_table_of_contents, history_page_table_of_contents, tags_encountered, entries_by_tag):
+    page, content = create_template_page(journal, f"{journal.name} archive", False)
 
     toc_banner = ET.SubElement(content, 'h1')
     toc_banner.text = 'Number of entries: %s' % entry_count
@@ -654,8 +640,8 @@ def create_table_of_contents_page(journal_short_name, entry_count, entries_table
     return html_as_string
 
 
-def create_uncached_images_report_page(journal_short_name, entries):
-    page, content = create_template_page(journal_short_name, "%s uncached images" % journal_short_name, False)
+def create_uncached_images_report_page(journal, entries):
+    page, content = create_template_page(journal, "{journal.name} uncached images", False)
 
     toc_banner = ET.SubElement(content, 'h1')
     toc_banner.text = 'Number of entries with uncached (possibly broken) images: %s' % len(entries)
@@ -677,13 +663,13 @@ def create_uncached_images_report_page(journal_short_name, entries):
     return html_as_string
 
 
-def download_entry_image(img_url, journal_short_name, subfolder, image_id, entry_url, ljuniq):
+def download_entry_image(img_url, journal, subfolder, image_id, entry_url, unique):
     try:
         headers = {}
         # A URL is not mandatory in the journal data, so we need to check that.
-        if (entry_url is not None) and (ljuniq is not None):
+        if (entry_url is not None) and (unique is not None):
             # Only necessary for Dreamwidth-hosted images, but does no harm generally.
-            headers = {'Referer': entry_url, 'Cookie': "ljuniq="+ljuniq}
+            headers = {'Referer': entry_url, 'Cookie': "unique="+unique}
 
         image_req = urllib.request.urlopen(urllib.request.Request(img_url, headers = headers), timeout = 4)
         if image_req.headers.get_content_maintype() != 'image':
@@ -708,18 +694,18 @@ def download_entry_image(img_url, journal_short_name, subfolder, image_id, entry
 
         # Make sure our cache folder and subfolder exist
         try:
-            os.mkdir("%s/images" % (journal_short_name))
+            os.mkdir(f"{journal.name}/images")
         except OSError as e:
             if e.errno == 17:   # Folder already exists
                 pass
         try:
-            os.mkdir("%s/images/%s" % (journal_short_name, subfolder))
+            os.mkdir(f"{journal.name}/images/{subfolder}")
         except OSError as e:
             if e.errno == 17:   # Folder already exists
                 pass
 
         # Copy the file stream directly into the file and close both
-        pic_file = open("%s/images/%s" % (journal_short_name, filename), "wb")
+        pic_file = open(f"{journal.name}/images/{filename}", "wb")
         shutil.copyfileobj(image_req, pic_file)
         image_req.close()
         pic_file.close()
@@ -735,22 +721,17 @@ def download_entry_image(img_url, journal_short_name, subfolder, image_id, entry
         return (1, None)
 
 
-def ljdumptohtml(username, journal_short_name, ljuniq=None, verbose=True, cache_images=True, retry_images=True):
+def ljdumptohtml(
+    config, db, journal_name, cache_images=True, retry_images=True):
+    username=config.username,
+    journal = Journal(journal_name)
+    unique=config.unique,
+    verbose=config.verbose,
     if verbose:
-        print("Starting conversion for: %s" % journal_short_name)
+        print(f"Starting conversion for: {journal}")
 
-    conn = None
-    cur = None
-
-    # create a database connection
-    conn = connect_to_local_journal_db("%s/journal.db" % journal_short_name, verbose)
-    if not conn:
-        print("Database could not be opened for journal %s" % journal_short_name)
-        os._exit(os.EX_IOERR)
-    cur = conn.cursor()
-
-    all_entries = get_all_events(cur, verbose)
-    all_comments = get_all_comments(cur, verbose)
+    all_entries = db.get_all_events()
+    all_comments = db.get_all_comments()
 
     # Create arrays of comments by entry ID
     comments_grouped_by_entry = {}
@@ -768,13 +749,13 @@ def ljdumptohtml(username, journal_short_name, ljuniq=None, verbose=True, cache_
     entries_by_date = sorted(all_entries, key=lambda x: x['eventtime_unix'], reverse=False)
 
     # Fetch all user icons and sort by keyword
-    all_icons = get_all_icons(cur, verbose)
+    all_icons = db.get_all_icons()
     icons_by_keyword = {}
     for icon in all_icons:
         icons_by_keyword[icon['keywords']] = icon
 
     # Fetch mood information and turn into a dictionary
-    all_moods = get_all_moods(cur, verbose)
+    all_moods = db.get_all_moods()
     moods_by_id = {}
     for mood in all_moods:
         moods_by_id[mood['id']] = mood
@@ -784,7 +765,7 @@ def ljdumptohtml(username, journal_short_name, ljuniq=None, verbose=True, cache_
     #
 
     if cache_images:
-        dw_hosted_pattern = re.compile('^https://(\w+).dreamwidth.org/file/\d+x\d+/(.+)')
+        dw_hosted_pattern = re.compile(r'^https://(\w+).dreamwidth.org/file/\d+x\d+/(.+)')
         image_resolve_max = 200
         entry_index = 0
         while image_resolve_max > 0:
@@ -805,7 +786,7 @@ def ljdumptohtml(username, journal_short_name, ljuniq=None, verbose=True, cache_
                         dw_hosted = dw_hosted_pattern.search(image_url)
                         url_to_cache = 'https://' + dw_hosted.group(1) + '.dreamwidth.org/file/' + dw_hosted.group(2)
 
-                    cached_image = get_or_create_cached_image_record(cur, verbose, url_to_cache, entry_date)
+                    cached_image = db.get_or_create_cached_image_record(url_to_cache, entry_date)
                     try_cache = True
                     # If a fetch was already attempted less than one day ago, don't try again
                     if cached_image['date_last_attempted']:
@@ -819,20 +800,17 @@ def ljdumptohtml(username, journal_short_name, ljuniq=None, verbose=True, cache_
                         image_id = cached_image['id']
                         cache_result = 0
                         img_filename = None
-                        (cache_result, img_filename) = download_entry_image(url_to_cache, journal_short_name, subfolder, image_id, entry['url'], ljuniq)
+                        (cache_result, img_filename) = download_entry_image(url_to_cache, journal, subfolder, image_id, entry['url'], unique)
                         if (cache_result == 0) and (img_filename is not None):
-                            report_image_as_cached(cur, verbose, image_id, img_filename, entry_date)
+                            db.report_image_as_cached(image_id, img_filename, entry_date)
                             image_resolve_max -= 1
                         else:
-                            report_image_as_attempted(cur, verbose, image_id)
+                            db.report_image_as_attempted(image_id)
 
-    all_cached = get_all_successfully_cached_image_records(cur, verbose)
+    all_cached = db.get_all_successfully_cached_image_records()
     image_urls_to_filenames = {}
     for i in all_cached:
         image_urls_to_filenames[i['url']] = i['filename']
-
-    #pprint.pprint(image_urls_to_filenames)
-    #os._exit(os.EX_OK)
 
     #
     # Entry pages, one per entry.
@@ -843,7 +821,7 @@ def ljdumptohtml(username, journal_short_name, ljuniq=None, verbose=True, cache_
     print("Rendering %s entry pages..." % (len(entries_by_date)))
 
     try:
-        os.mkdir("%s/entries" % (journal_short_name))
+        os.mkdir(f"{journal.name}/entries")
     except OSError as e:
         if e.errno == 17:   # Folder already exists
             pass
@@ -854,7 +832,8 @@ def ljdumptohtml(username, journal_short_name, ljuniq=None, verbose=True, cache_
 
     for i in range(0, len(entries_by_date)):
         entry = entries_by_date[i]
-        entry_date = datetime.utcfromtimestamp(entry['eventtime_unix'])
+        entry_timestamp = entry['eventtime_unix']
+        entry_date = datetime.utcfromtimestamp(entry_timestamp)
         entry_year_and_month_str = entry_date.strftime("%Y-%m")
 
         # Used for building a table of contents later
@@ -882,7 +861,7 @@ def ljdumptohtml(username, journal_short_name, ljuniq=None, verbose=True, cache_
             next_entry = entries_by_date[i+1]
 
         page = create_single_entry_page(
-                    journal_short_name=journal_short_name,
+                    journal=journal,
                     entry=entry,
                     comments=comments_grouped_by_entry[entry['itemid']],
                     image_urls_to_filenames=image_urls_to_filenames,
@@ -891,7 +870,8 @@ def ljdumptohtml(username, journal_short_name, ljuniq=None, verbose=True, cache_
                     previous_entry=previous_entry,
                     next_entry=next_entry
                 )
-        write_html("%s/entries/entry-%s.html" % (journal_short_name, entry['itemid']), page)
+
+        journal.write_text("entries/entry-{entry['itemid']}.html", page, entry_timestamp)
 
         entry_body = entry['event']
         (entry_body, uncached) = resolve_cached_image_references(entry_body, image_urls_to_filenames)
@@ -919,7 +899,7 @@ def ljdumptohtml(username, journal_short_name, ljuniq=None, verbose=True, cache_
     print("Rendering %s history pages..." % (len(groups_of_twenty)))
 
     try:
-        os.mkdir("%s/history" % (journal_short_name))
+        os.mkdir(f"{journal.name}/history")
     except OSError as e:
         if e.errno == 17:   # Folder already exists
             pass
@@ -935,7 +915,7 @@ def ljdumptohtml(username, journal_short_name, ljuniq=None, verbose=True, cache_
 
         current_group = groups_of_twenty[i]
         page = create_history_page(
-                    journal_short_name=journal_short_name,
+                    journal=journal,
                     entries=current_group,
                     comments_grouped_by_entry=comments_grouped_by_entry,
                     image_urls_to_filenames=image_urls_to_filenames,
@@ -945,7 +925,7 @@ def ljdumptohtml(username, journal_short_name, ljuniq=None, verbose=True, cache_
                     previous_page_entry_count=previous_count,
                     next_page_entry_count=next_count
                 )
-        write_html("%s/history/page-%s.html" % (journal_short_name, i+1), page)
+        journal.write_text(f"history/page-{i+1}.html", page)
 
         # Used for building a table of contents later
         toc = {
@@ -986,10 +966,10 @@ def ljdumptohtml(username, journal_short_name, ljuniq=None, verbose=True, cache_
     #
 
     page = create_uncached_images_report_page(
-            journal_short_name=journal_short_name,
+            journal=journal,
             entries=entries_with_uncached_images,
         )
-    write_html("%s/uncached_images_report.html" % journal_short_name, page)
+    journal.write_text("uncached_images_report.html", page)
 
     print("Rendering table of contents page...")
 
@@ -998,27 +978,26 @@ def ljdumptohtml(username, journal_short_name, ljuniq=None, verbose=True, cache_
     #
 
     page = create_table_of_contents_page(
-            journal_short_name=journal_short_name,
+            journal=journal,
             entry_count=len(entries_by_date),
             entries_table_of_contents=entries_table_of_contents,
             history_page_table_of_contents=history_page_table_of_contents,
             tags_encountered=tags_encountered,
             entries_by_tag=entries_by_tag,
         )
-    write_html("%s/index.html" % journal_short_name, page)
+    journal.write_text("index.html", page)
 
     print("Copying support files...")
 
     # Copy the default stylesheet into the journal folder
     source = "stylesheet.css"
-    dest = "%s/stylesheet.css" % (journal_short_name)
+    dest = f"{journal.workdir}/stylesheet.css"
     shutil.copyfile(source, dest)
     # Copy a generic user icon into the journal folder
     source = "user.png"
-    dest = "%s/user.png" % (journal_short_name)
+    dest = f"{journal.workdir}/user.png"
     shutil.copyfile(source, dest)
-
-    finish_with_database(conn, cur)
+    db.close()
 
     print("Done!")
 
@@ -1032,48 +1011,15 @@ if __name__ == "__main__":
     args.add_argument("--dont_retry_images", "-d", action='store_false', dest='retry_images',
                       help="don't retry images that failed to cache once already")
     args = args.parse_args()
-    if os.access("ljdump.config", os.F_OK):
-        config = xml.dom.minidom.parse("ljdump.config")
-        username = config.documentElement.getElementsByTagName("username")[0].childNodes[0].data
-        journals = [e.childNodes[0].data for e in config.documentElement.getElementsByTagName("journal")]
-        if not journals:
-            journals = [username]
 
-        ljuniq = None
-        # If a user is hosting images on Dreamwidth and using a config file, they will
-        # put their cookie in the config file.  Asking for it every time would annoy users
-        # who are not hosting images on Dreamwidth.
-        if args.cache_images:
-            ljuniq_els = config.documentElement.getElementsByTagName("ljuniq")
-            if len(ljuniq_els) > 0:
-                ljuniq = ljuniq_els[0].childNodes[0].data
-    else:
-        print("ljdumptohtml - livejournal (or Dreamwidth, etc) archive to html utility")
-        print
-        default_server = "https://livejournal.com"
-        server = raw_input("Alternative server to use (e.g. 'https://www.dreamwidth.org'), or hit return for '%s': " % default_server) or default_server
-        print
-        print("Enter your Livejournal (or Dreamwidth, etc) username.")
-        print
-        username = raw_input("Username: ")
-        print
-        journal = raw_input("Journal to render (or hit return to render '%s'): " % username)
-        print
-        if journal:
-            journals = [journal]
-        else:
-            journals = [username]
-        ljuniq = None
-        if args.cache_images:
-            ljuniq = getpass("ljuniq cookie (for Dreamwidth hosted image downloads, leave blank otherwise): ")
-        print
+    config = setup("ljdump.config", args)
 
-    for journal in journals:
+    for journal_name in config.journals:
+        journal = Journal(journal_name)
         ljdumptohtml(
-            username=username,
-            ljuniq=ljuniq,
-            journal_short_name=journal,
-            verbose=args.verbose,
+            config,
+            f"{journal.workdir}/journal.db",
+            journal_name=journal_name,
             cache_images=args.cache_images,
             retry_images=args.retry_images
         )
