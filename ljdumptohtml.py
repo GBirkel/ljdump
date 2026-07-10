@@ -1051,13 +1051,13 @@ if __name__ == "__main__":
         print("ljdumptohtml - livejournal (or Dreamwidth, etc) archive to html utility")
         print
         default_server = "https://livejournal.com"
-        server = raw_input("Alternative server to use (e.g. 'https://www.dreamwidth.org'), or hit return for '%s': " % default_server) or default_server
+        server = input("Alternative server to use (e.g. 'https://www.dreamwidth.org'), or hit return for '%s': " % default_server) or default_server
         print
         print("Enter your Livejournal (or Dreamwidth, etc) username.")
         print
-        username = raw_input("Username: ")
+        username = input("Username: ")
         print
-        journal = raw_input("Journal to render (or hit return to render '%s'): " % username)
+        journal = input("Journal to render (or hit return to render '%s'): " % username)
         print
         if journal:
             journals = [journal]
